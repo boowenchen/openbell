@@ -1,0 +1,113 @@
+{
+  "actors": [
+    "public",
+    "bidder",
+    "other_bidders",
+    "creator",
+    "keeper",
+    "authorized_viewer",
+    "zama_kms_threshold",
+    "rpc_and_relayer"
+  ],
+  "facts": [
+    {
+      "fact": "Individual order quantity q and limit price index L",
+      "encrypted": true,
+      "visible_to": ["bidder", "zama_kms_threshold"],
+      "granted_to": ["authorized_viewer"],
+      "how": "FHE encrypted input (euint64, euint8); persistent ACL granted only to the token's OpeningBook clone, the order owner, and up to 3 explicit viewers via disclose(). ConfidentialWBNB and LotWrapper disable requestDiscloseEncryptedAmount() to close that wrapper entrypoint, while any authorized viewer (EOA, contract, or EIP-7702) holding persistent FHE ACL can still invoke public decryption (e.g., via cWBNB.unwrap or ACL.allowForDecryption) and must be trusted."
+    },
+    {
+      "fact": "Required escrow need = q * p_L and actual transferred cWBNB escrow t",
+      "encrypted": true,
+      "visible_to": ["bidder", "zama_kms_threshold"],
+      "granted_to": ["authorized_viewer"],
+      "how": "Computed homomorphically via 5-bit encrypted price mux and ConfidentialWBNB confidentialTransferFrom; actual transfer receipt t prevents unfunded ghost bids from inflating demand or draining escrow."
+    },
+    {
+      "fact": "Non-clearing cumulative demand DL_k, funded order counter, and per-order prefix snapshots",
+      "encrypted": true,
+      "visible_to": ["zama_kms_threshold"],
+      "granted_to": [],
+      "how": "Encrypted euint64 and euint16 internal book storage with FHE.allowThis only; never made publicly decryptable or shared with bidders, creators, keepers, or viewers."
+    },
+    {
+      "fact": "Individual fill x_i, LotWrapper delivery, telescoping payment pay_i, cWBNB refund, and shortfall debts",
+      "encrypted": true,
+      "visible_to": ["bidder", "zama_kms_threshold"],
+      "granted_to": ["authorized_viewer"],
+      "how": "Computed homomorphically in prepareClaim() and claim(); every settled order receives two confidential ERC-7984 transfers (LotWrapper + cWBNB). ConfidentialWBNB and LotWrapper disable ERC7984.requestDiscloseEncryptedAmount(); plaintext becomes public on-chain if the owner unwraps or if any authorized viewer (EOA, contract, or EIP-7702) invokes FHE public decryption (e.g., cWBNB.unwrap or ACL.allowForDecryption)."
+    },
+    {
+      "fact": "Published batch clearing tuple (ok, k*, T, buyersRationed, A_p, A_lvl)",
+      "encrypted": false,
+      "visible_to": [
+        "public",
+        "bidder",
+        "other_bidders",
+        "creator",
+        "keeper",
+        "authorized_viewer",
+        "zama_kms_threshold",
+        "rpc_and_relayer"
+      ],
+      "granted_to": [],
+      "how": "Published once at clearing phase 4 via FHE.makePubliclyDecryptable and verified on-chain via FHE.checkSignatures() in settle(). If fundedCount < 3 or T == 0, all numeric fields are masked to 0 with ok = false. In thin batches (1-2 orders at k*), A_lvl - A_p can allow size inference by subtraction."
+    },
+    {
+      "fact": "Single OpenFour Core curve purchase (T lots, gross WBNB C(T), charged cWBNB, dustWei) and trade gate phase",
+      "encrypted": false,
+      "visible_to": [
+        "public",
+        "bidder",
+        "other_bidders",
+        "creator",
+        "keeper",
+        "authorized_viewer",
+        "zama_kms_threshold",
+        "rpc_and_relayer"
+      ],
+      "granted_to": [],
+      "how": "Public on-chain during OpeningBook.execute() via core.buy(token, T * LOT, gross, 0, \"\") emitting TradeExecuted and Bought, and readable from OpeningAuction.phase(token) and SealedOpenTradeModule.evaluate()."
+    },
+    {
+      "fact": "On-chain verified 32-tier supply table N_0..N_31, price grid p_0..p_31, and preset 9100002 parameters",
+      "encrypted": false,
+      "visible_to": [
+        "public",
+        "bidder",
+        "other_bidders",
+        "creator",
+        "keeper",
+        "authorized_viewer",
+        "zama_kms_threshold",
+        "rpc_and_relayer"
+      ],
+      "granted_to": [],
+      "how": "Publicly stored on OpeningBook registration and validated on-chain against OpenFour.cost() and SealedOpenPresetValidator; no trust in the supply table submitter."
+    },
+    {
+      "fact": "Wallet addresses, timestamps, order count, 0.0001 BNB keeper fee, 0.005 BNB launch bond, disclose() viewer addresses, and cWBNB wrap/unwrap amounts",
+      "encrypted": false,
+      "visible_to": [
+        "public",
+        "bidder",
+        "other_bidders",
+        "creator",
+        "keeper",
+        "authorized_viewer",
+        "zama_kms_threshold",
+        "rpc_and_relayer"
+      ],
+      "granted_to": [],
+      "how": "Standard public EVM transaction metadata and ERC-20 wrap/unwrap logs. Wrapping cWBNB during the open window exposes a bidder's budget ceiling, which is why the preparation phase precedes the open window."
+    },
+    {
+      "fact": "Client IP address and RPC/relayer request metadata",
+      "encrypted": false,
+      "visible_to": ["rpc_and_relayer"],
+      "granted_to": [],
+      "how": "Network transport metadata observed by RPC providers and Zama relayer endpoints; not FHE-encrypted and out of scope for on-chain confidentiality."
+    }
+  ]
+}

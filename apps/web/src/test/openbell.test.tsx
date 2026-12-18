@@ -1,0 +1,356 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { App } from '../App';
+import {
+  computePublicVsSealedComparison,
+  SIMULATOR_PRESETS,
+  simulateOpening,
+  type BidInput,
+} from '../lib/curveEngine';
+import { CURVE_POINTS, POLICY, SUPPLY_TABLE } from '../lib/openfourData';
+import { ALL_PHASES, evaluateTradeGate } from '../lib/phaseGate';
+import { resolveCellStatus } from '../components/VisibilityMatrix';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+
+function readRepoFile(relPath: string): string {
+  return fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+}
+
+function collectFiles(dir: string, exts: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.git') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectFiles(full, exts));
+    } else if (exts.some((ext) => entry.name.endsWith(ext))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe('OpenBell Bonding-Curve Math & Conservation (T = 1..79)', () => {
+  it('matches exact chain-97 OpenFour fork-measured spotlight costs', () => {
+    expect(CURVE_POINTS[1]?.costUnits).toBe(326);
+    expect(CURVE_POINTS[5]?.costUnits).toBe(1_689);
+    expect(CURVE_POINTS[20]?.costUnits).toBe(7_916);
+    expect(CURVE_POINTS[40]?.costUnits).toBe(20_529);
+    expect(CURVE_POINTS[79]?.costUnits).toBe(96_226);
+  });
+
+  it('proves non-decreasing average cost C(t)/t and ceil(C(t)/1e12)/t across all t = 1..79', () => {
+    for (let t = 2; t <= POLICY.capLots; t++) {
+      const prev = CURVE_POINTS[t - 1]!;
+      const cur = CURVE_POINTS[t]!;
+      expect(cur.costWei * BigInt(t - 1) >= prev.costWei * BigInt(t)).toBe(true);
+      expect(cur.costUnits * (t - 1) >= prev.costUnits * t).toBe(true);
+    }
+  });
+
+  it('reproduces the exact 32-tier on-chain verified supply table N_0..N_31 and optimality bounds', () => {
+    const expectedPrefix = [0, 8, 17, 25, 33, 40, 46, 51, 56, 61, 65, 69, 73, 76, 79];
+    expect(SUPPLY_TABLE).toHaveLength(32);
+    for (let k = 0; k < 15; k++) {
+      expect(SUPPLY_TABLE[k]?.supplyLots).toBe(expectedPrefix[k]);
+    }
+    for (let k = 15; k < 32; k++) {
+      expect(SUPPLY_TABLE[k]?.supplyLots).toBe(79);
+    }
+
+    for (const tier of SUPPLY_TABLE) {
+      const n = tier.supplyLots;
+      if (n > 0) {
+        expect(CURVE_POINTS[n]!.costUnits).toBeLessThanOrEqual(n * tier.priceUnits);
+      }
+      if (n < POLICY.capLots) {
+        expect(CURVE_POINTS[n + 1]!.costUnits).toBeGreaterThan((n + 1) * tier.priceUnits);
+      }
+    }
+  });
+
+  it('conserves lots, telescoping ceiling payments (0 dust), and individual rationality across all presets', () => {
+    for (const preset of SIMULATOR_PRESETS) {
+      const sim = simulateOpening(preset.bids, {
+        simulateTimeoutRewrap: preset.simulateTimeoutRewrap,
+      });
+
+      expect(sim.invariants.totalFillEqualsT).toBe(true);
+      expect(sim.invariants.totalPaymentEqualsCharged).toBe(true);
+      expect(sim.invariants.zeroBookDust).toBe(true);
+      expect(sim.invariants.allAvgCostWithinOneUnit).toBe(true);
+      expect(sim.invariants.leavesAtLeastOneLotUnsold).toBe(true);
+
+      for (const order of sim.orders) {
+        expect(order.individualChecks.fillWithinQ).toBe(true);
+        expect(order.individualChecks.paymentWithinLimit).toBe(true);
+        expect(order.individualChecks.avgCostWithinOneUnit).toBe(true);
+        expect(order.individualChecks.exactEscrowConservation).toBe(true);
+      }
+
+      if (preset.id === 'safety-cap') {
+        expect(sim.outcomeKind).toBe('EXECUTED');
+        expect(sim.clearing.volume).toBe(79);
+        expect(sim.chargedUnits).toBe(96_226);
+        expect(sim.remainingSaleLots).toBe(1);
+      } else if (preset.id === 'sub-quorum') {
+        expect(sim.outcomeKind).toBe('SUB_QUORUM_REFUND');
+        expect(sim.clearing.ok).toBe(false);
+        expect(sim.clearing.kStar).toBe(0);
+        expect(sim.clearing.volume).toBe(0);
+        expect(sim.clearing.priority).toBe(0);
+        expect(sim.clearing.level).toBe(0);
+      } else if (preset.id === 'timeout-rewrap') {
+        expect(sim.outcomeKind).toBe('TIMEOUT_REWRAP_REFUND');
+        expect(sim.rewrappedUnits).toBe(sim.ceilingUnits);
+        expect(sim.chargedUnits).toBe(0);
+      } else if (preset.id === 'creator-equalized') {
+        const cmp = computePublicVsSealedComparison(sim);
+        expect(cmp).not.toBeNull();
+        expect(cmp!.publicCurveSpreadPct).toBeGreaterThan(20);
+        expect(Math.abs(cmp!.sealedCreatorAvgUnits - cmp!.sealedRetailAvgUnits)).toBeLessThan(1);
+      }
+    }
+  });
+
+  it('holds exact conservation across 60 deterministic randomized order books', () => {
+    let seed = 0x51a7c3;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+
+    for (let run = 0; run < 60; run++) {
+      const count = 3 + (next() % 10);
+      const bids: BidInput[] = [];
+      for (let i = 0; i < count; i++) {
+        const limitTier = next() % 24;
+        const quantity = 1 + (next() % 25);
+        const funded = next() % 8 !== 0;
+        const need = quantity * SUPPLY_TABLE[limitTier]!.priceUnits;
+        bids.push({
+          id: i + 1,
+          label: `B${i + 1}`,
+          address: `0x0000…${i}`,
+          role: i === 0 ? 'Creator' : 'Public',
+          quantity,
+          limitTier,
+          balanceUnits: funded ? need + 5_000 : Math.floor(need / 2),
+        });
+      }
+
+      const sim = simulateOpening(bids);
+      expect(sim.invariants.totalFillEqualsT).toBe(true);
+      expect(sim.invariants.totalPaymentEqualsCharged).toBe(true);
+      expect(sim.invariants.zeroBookDust).toBe(true);
+      expect(sim.invariants.allAvgCostWithinOneUnit).toBe(true);
+      expect(sim.invariants.leavesAtLeastOneLotUnsold).toBe(true);
+      expect(sim.clearing.volume).toBeLessThanOrEqual(POLICY.capLots);
+    }
+  });
+});
+
+describe('SealedOpenTradeModule 12-Phase Fail-Closed Gate Matrix', () => {
+  it('enforces exact allow/block policy across all 12 phases, roles, directions, and faults', () => {
+    for (const phase of ALL_PHASES) {
+      const isOpenPhase = phase === 'EXECUTED' || phase === 'REFUNDING';
+
+      const bookBuy = evaluateTradeGate({ phase, callerRole: 'OPENING_BOOK', isBuy: true, pastStrictDeadline: false });
+      const bookSell = evaluateTradeGate({ phase, callerRole: 'OPENING_BOOK', isBuy: false, pastStrictDeadline: false });
+      const extBuy = evaluateTradeGate({ phase, callerRole: 'EXTERNAL_TRADER', isBuy: true, pastStrictDeadline: false });
+      const extSell = evaluateTradeGate({ phase, callerRole: 'EXTERNAL_TRADER', isBuy: false, pastStrictDeadline: false });
+      const creatorBuy = evaluateTradeGate({ phase, callerRole: 'CREATOR', isBuy: true, pastStrictDeadline: false });
+      const wrongToken = evaluateTradeGate({ phase, callerRole: 'WRONG_TOKEN', isBuy: true, pastStrictDeadline: false });
+      const viewFault = evaluateTradeGate({ phase, callerRole: 'AUCTION_VIEW_FAULT', isBuy: true, pastStrictDeadline: false });
+
+      expect(bookBuy.allowed).toBe(isOpenPhase || phase === 'EXECUTING');
+      expect(bookSell.allowed).toBe(isOpenPhase);
+      expect(extBuy.allowed).toBe(isOpenPhase);
+      expect(extSell.allowed).toBe(isOpenPhase);
+      expect(creatorBuy.allowed).toBe(isOpenPhase);
+      expect(wrongToken.allowed).toBe(false);
+      expect(viewFault.allowed).toBe(false);
+
+      for (const r of [bookBuy, bookSell, extBuy, extSell, creatorBuy, wrongToken, viewFault]) {
+        expect(r.feeTiersCount).toBe(0);
+        if (!r.allowed) {
+          expect(r.revertSelector).toBe('OpeningClosed(token)');
+          expect(r.maxAmount).toBe('0');
+        } else {
+          expect(r.revertSelector).toBeNull();
+          expect(r.maxAmount).toBe('type(uint256).max');
+        }
+      }
+
+      // Strict expiry > closeAt + 600s releases every active phase except UNREGISTERED
+      const expired = evaluateTradeGate({
+        phase,
+        callerRole: 'EXTERNAL_TRADER',
+        isBuy: true,
+        pastStrictDeadline: true,
+      });
+      expect(expired.allowed).toBe(phase !== 'UNREGISTERED');
+    }
+  });
+});
+
+describe('Release Hygiene, Parity & Security Invariants', () => {
+  it('matches THREAT-MODEL.md §1 table cell-for-cell against visibility.json', () => {
+    const vis = JSON.parse(readRepoFile('visibility.json')) as {
+      actors: string[];
+      facts: Array<{
+        fact: string;
+        encrypted: boolean;
+        visible_to: string[];
+        granted_to: string[];
+        how: string;
+      }>;
+    };
+    const tm = readRepoFile('THREAT-MODEL.md');
+
+    // Extract §1 markdown table lines between "## 1." and "## 2."
+    const sec1 = tm.split('## 2.')[0] ?? '';
+    const tableLines = sec1
+      .split(/\r?\n/)
+      .filter((line) => line.trim().startsWith('|'))
+      .slice(2); // skip header and separator row
+
+    expect(tableLines).toHaveLength(vis.facts.length);
+
+    let hasHiddenFhe = false;
+    let hasNotVisible = false;
+    let hasGrantedAcl = false;
+
+    tableLines.forEach((line, idx) => {
+      const cells = line
+        .split('|')
+        .slice(1, -1)
+        .map((c) => c.trim());
+      const factObj = vis.facts[idx]!;
+      expect(cells[0]).toBe(factObj.fact);
+      expect(cells).toHaveLength(vis.actors.length + 2);
+
+      vis.actors.forEach((actor, actorIdx) => {
+        const expected = resolveCellStatus(factObj, actor);
+        const actual = cells[actorIdx + 1];
+        expect(actual).toBe(expected);
+        if (actual === 'HIDDEN (FHE)') hasHiddenFhe = true;
+        if (actual === 'NOT VISIBLE') hasNotVisible = true;
+        if (actual === 'GRANTED (ACL)') hasGrantedAcl = true;
+      });
+    });
+
+    expect(hasHiddenFhe).toBe(true);
+    expect(hasNotVisible).toBe(true);
+    expect(hasGrantedAcl).toBe(true);
+  });
+
+  it('verifies every ref in evidence.json exists inside the repo', () => {
+    const records = JSON.parse(readRepoFile('evidence.json')) as Array<{ ref: string }>;
+    expect(records.length).toBeGreaterThanOrEqual(10);
+    for (const rec of records) {
+      const abs = path.join(REPO_ROOT, rec.ref);
+      expect(fs.existsSync(abs), `Missing evidence ref: ${rec.ref}`).toBe(true);
+    }
+  });
+
+  it('verifies MIT LICENSE, strict _headers CSP, and README GitHub + live links', () => {
+    const license = readRepoFile('LICENSE');
+    expect(license).toContain('MIT License');
+    expect(license).toContain('Copyright (c) 2026 sidecoo');
+
+    const headers = readRepoFile('apps/web/public/_headers');
+    expect(headers).toContain("frame-ancestors 'none'");
+    expect(headers).toContain("object-src 'none'");
+    expect(headers).toContain("base-uri 'none'");
+    expect(headers).toContain('Cross-Origin-Opener-Policy: same-origin');
+    expect(headers).toContain('Cross-Origin-Embedder-Policy: credentialless');
+    expect(headers).toContain('Cross-Origin-Resource-Policy: same-origin');
+    expect(headers).toContain('X-Frame-Options: DENY');
+
+    const readme = readRepoFile('README.md');
+    expect(readme).toContain(POLICY.githubUrl);
+    expect(readme).toContain(POLICY.liveUrl);
+    expect(readme).toContain('callbook');
+    expect(readme).toContain('MIT');
+  });
+
+  it('enforces zero external CDNs, zero local paths, zero AI strings, and zero forbidden claims', () => {
+    const filesToScan = [
+      path.join(REPO_ROOT, 'README.md'),
+      path.join(REPO_ROOT, 'THREAT-MODEL.md'),
+      path.join(REPO_ROOT, 'visibility.json'),
+      path.join(REPO_ROOT, 'evidence.json'),
+      path.join(REPO_ROOT, 'docs/BSC-SNIPER-DATA.md'),
+      path.join(REPO_ROOT, 'apps/web/index.html'),
+      ...collectFiles(path.join(REPO_ROOT, 'apps/web/src'), ['.ts', '.tsx', '.css']).filter(
+        (f) => !f.endsWith('openbell.test.tsx'),
+      ),
+    ];
+
+    const forbiddenPatterns: readonly { label: string; regex: RegExp }[] = [
+      { label: 'external CDN', regex: /(fonts\.googleapis\.com|fonts\.gstatic\.com|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|esm\.sh)/i },
+      { label: 'local path', regex: /([A-Z]:\\(?:AI|Users)\\|\/Users\/[a-z0-9_-]+\/)/i },
+      { label: 'AI attribution', regex: /(Co-Authored-By|Anthropic|OpenAI|ChatGPT|Claude\s?(3|4|Sonnet|Opus|Code)|Gemini\s?(1\.5|2|3|Pro|Flash)|Antigravity)/i },
+      { label: 'forbidden claim: mainnet ready', regex: /\bmainnet[\s-]ready\b/i },
+      { label: 'forbidden claim: zero leaks', regex: /\bzero[\s-]leaks\b/i },
+    ];
+
+    for (const file of filesToScan) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const rule of forbiddenPatterns) {
+        expect(rule.regex.test(content), `${rule.label} found in ${file}`).toBe(false);
+      }
+      // Ensure we never claim "is audited" / "fully audited" (while allowing "unaudited" and "independent audit")
+      expect(/\b(is|fully|independently)\s+audited\b/i.test(content), `Claimed audited in ${file}`).toBe(false);
+    }
+  });
+});
+
+describe('OpenBell Console UI Rendering & Navigation', () => {
+  it('renders header/footer links, BSC telemetry, all 4 tabs, perspectives, and visibility badges', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Header & Footer links
+    const githubLinks = screen.getAllByRole('link', { name: /openbell/i });
+    expect(githubLinks.some((a) => a.getAttribute('href') === POLICY.githubUrl)).toBe(true);
+    expect(githubLinks.some((a) => a.getAttribute('href') === POLICY.liveUrl)).toBe(true);
+
+    // BSC Telemetry Banner
+    expect(screen.getByText('65.6%')).toBeInTheDocument();
+    expect(screen.getByText('+25.5 BNB')).toBeInTheDocument();
+
+    // Switch simulator preset to Creator Self-Buy Equalized and check Audit Replay perspective
+    await user.click(screen.getByRole('button', { name: /Creator Self-Buy Equalized/i }));
+    expect(screen.getByText(/OPEN-CURVE SPREAD ELIMINATED/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /Self-Disclosed Audit Replay/i }));
+    expect(screen.getByText(/Self-Disclosed Judge Audit Formula/i)).toBeInTheDocument();
+
+    // Tab 2: Preset & Phase Gate Explorer
+    await user.click(screen.getByRole('tab', { name: /OpenFour Preset & Phase Gate/i }));
+    expect(screen.getByText(/Open Partner Form Question/i)).toBeInTheDocument();
+    expect(screen.getByText(/Live Fail-Closed Phase Gate Tester/i)).toBeInTheDocument();
+
+    // Tab 3: Selective Visibility Matrix
+    await user.click(screen.getByRole('tab', { name: /Selective Visibility Matrix/i }));
+    const matrixPanel = screen.getByRole('region', { name: /Selective Visibility Matrix/i });
+    expect(within(matrixPanel).getAllByText('HIDDEN (FHE)').length).toBeGreaterThan(0);
+    expect(within(matrixPanel).getAllByText('NOT VISIBLE').length).toBeGreaterThan(0);
+    expect(within(matrixPanel).getAllByText('GRANTED (ACL)').length).toBeGreaterThan(0);
+
+    // Tab 4: Evidence, Fork Proofs & HCU
+    await user.click(screen.getByRole('tab', { name: /Evidence, Fork Proofs & HCU/i }));
+    expect(screen.getByText('63 / 63')).toBeInTheDocument();
+    expect(screen.getByText('5 / 5 KILLED')).toBeInTheDocument();
+    expect(screen.getByText('8 / 8 Sourcify')).toBeInTheDocument();
+    expect(screen.getByText('0x0AF7EF917FbD4af0359606Ee524befd1Ea947ed4')).toBeInTheDocument();
+    expect(screen.getByText('0xe2A1dC6AC46c9644e0941111650199D4F523BaB9')).toBeInTheDocument();
+    expect(screen.getByText('0x9CcEB94Eff5859B29878A7074E94c8026778f376')).toBeInTheDocument();
+  });
+});

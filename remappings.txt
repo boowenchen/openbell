@@ -1,0 +1,9 @@
+callbook/=../callbook/
+oft/=../../verify/openfour/upstream/contracts/
+forge-std/=../callbook/node_modules/forge-std/src/
+@fhevm/forge/=../callbook/node_modules/@fhevm/forge/src/
+encrypted-types/=../callbook/node_modules/encrypted-types/
+@fhevm/solidity/=../callbook/node_modules/@fhevm/solidity/
+@openzeppelin/confidential-contracts/=../callbook/node_modules/@openzeppelin/confidential-contracts/
+@openzeppelin/contracts/=../callbook/node_modules/@openzeppelin/contracts/
+@openzeppelin/contracts-upgradeable/=../callbook/node_modules/@openzeppelin/contracts-upgradeable/
